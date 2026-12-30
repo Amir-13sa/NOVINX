@@ -1,0 +1,297 @@
+name: NOVINX Build (Windows)
+# NOVINX Smart Lighting Technology - Developer & Customization:
+# Amirmahdi Saadati Otrabad
+# Builds NOVINX.exe + the NOVINX Setup installer on GitHub and
+# uploads them as a downloadable artifact.
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-win:
+    name: Build NOVINX.exe + Installer
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Unpack source if it was uploaded as a zip
+        shell: pwsh
+        run: |
+          $root = $env:GITHUB_WORKSPACE
+          if (-not (Test-Path (Join-Path $root 'Software/Lightpack.pro'))) {
+            $zip = Get-ChildItem -Path $root -Filter '*.zip' | Select-Object -First 1
+            if ($zip) {
+              Write-Host "Found $($zip.Name) - extracting into the repo root..."
+              Expand-Archive -Path $zip.FullName -DestinationPath $root -Force
+            }
+          }
+          if (-not (Test-Path (Join-Path $root 'Software/Lightpack.pro'))) {
+            Get-ChildItem -Path $root | ForEach-Object { Write-Host $_.Name }
+            throw "Source tree not found. Upload the CONTENTS of NOVINX-source.zip (the .github and Software folders at repo root), or keep NOVINX-source.zip in the repo root - this step extracts it automatically."
+          }
+          Write-Host "Source tree OK"
+      - name: Setup MSVC environment
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (-not $vsPath) {
+            throw "Visual Studio with VC++ x86/x64 tools not found"
+          }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (-not (Test-Path $vcvars)) {
+            throw "vcvarsall.bat not found at $vcvars"
+          }
+          Write-Host "Using $vcvars"
+
+          $before = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+
+          $marker = '__VSCMD_ENV_START__'
+          $output = & cmd.exe /d /s /c "call `"$vcvars`" x64 && echo $marker&& set"
+          $rc = $LASTEXITCODE
+
+          $inEnv = $false
+          $envLines = [System.Collections.Generic.List[string]]::new()
+          $exportedNames = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $output) {
+            if (-not $inEnv) {
+              if ($line.Trim() -eq $marker) {
+                $inEnv = $true
+              } else {
+                Write-Host $line
+              }
+              continue
+            }
+            $idx = $line.IndexOf('=')
+            if ($idx -le 0) { continue }
+            $name = $line.Substring(0, $idx)
+            $value = $line.Substring($idx + 1)
+            if ($name -ieq 'PROMPT') { continue }
+            if (-not $before.ContainsKey($name) -or $before[$name] -cne $value) {
+              $delim = "EOF_$([guid]::NewGuid().ToString('N'))"
+              $envLines.Add("$name<<$delim")
+              $envLines.Add($value)
+              $envLines.Add($delim)
+              $exportedNames.Add($name)
+            }
+          }
+
+          if ($rc -ne 0 -or -not $inEnv) {
+            throw "vcvarsall.bat failed (exit code $rc)"
+          }
+          if ($envLines.Count -gt 0) {
+            Add-Content -Path $env:GITHUB_ENV -Value $envLines -Encoding utf8NoBOM
+          }
+          Write-Host "Exported $($exportedNames.Count) MSVC environment variables: $($exportedNames -join ', ')"
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          cache: true
+          cache-key-prefix: install-qt-action-default
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          modules: qtserialport
+      - name: Set build vars
+        working-directory: ./Software
+        shell: bash
+        run: |
+          echo "DEFINES += WASAPI_SOUND_SUPPORT" > build-vars.prf
+          echo "DEFINES += NIGHTLIGHT_SUPPORT" >> build-vars.prf
+          echo "TARGET_ARCH = x86_64" >> build-vars.prf
+      - name: Set deterministic build env
+        shell: bash
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> $GITHUB_ENV
+          echo "QT_HASH_SEED=0" >> $GITHUB_ENV
+      - name: Build
+        working-directory: ./Software
+        shell: cmd
+        run: |
+          set QTDIR=%QT_ROOT_DIR%
+          call scripts\win32\generate_sln.bat > generate_sln.log 2>&1 || (type generate_sln.log & exit /b 1)
+          MSBuild.exe Lightpack.sln /p:Configuration=Release /flp:"LogFile=build_msbuild.log;Verbosity=normal"
+      - name: Run Tests
+        working-directory: ./Software
+        timeout-minutes: 10
+        shell: cmd
+        run: |
+          set PATH=%QT_ROOT_DIR%\bin;%PATH%
+          set QT_QPA_PLATFORM=offscreen
+          set QT_PLUGIN_PATH=%QT_ROOT_DIR%\plugins
+          set TEST_EXE=%CD%\tests\bin\LightpackTests.exe
+          if not exist "%TEST_EXE%" (
+            echo LightpackTests.exe not found at %TEST_EXE%
+            exit /b 1
+          )
+          if "%RUNNER_TEMP%"=="" (
+            echo RUNNER_TEMP is not set
+            exit /b 1
+          )
+          set TEST_WORKDIR=%RUNNER_TEMP%\lightpack-tests
+          if exist "%TEST_WORKDIR%" (
+            rmdir /s /q "%TEST_WORKDIR%" || exit /b 1
+          )
+          if exist "%TEST_WORKDIR%" (
+            echo Failed to remove stale "%TEST_WORKDIR%"
+            exit /b 1
+          )
+          mkdir "%TEST_WORKDIR%" || exit /b 1
+          pushd "%TEST_WORKDIR%" || exit /b 1
+          "%TEST_EXE%"
+          set TEST_RC=%ERRORLEVEL%
+          popd
+          rmdir /s /q "%TEST_WORKDIR%"
+          exit /b %TEST_RC%
+      - name: Prepare Installer
+        working-directory: ./Software
+        shell: bash
+        env:
+          PlatformToolset: v143
+        run: |
+          scripts/win32/prepare_installer.sh
+      - name: Normalize installer input timestamps
+        working-directory: ./Software
+        shell: pwsh
+        run: |
+          $epoch = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_DATE_EPOCH).UtcDateTime
+          Get-ChildItem -Path dist_windows -Recurse -File -Force | ForEach-Object {
+            $_.CreationTimeUtc = $epoch
+            $_.LastWriteTimeUtc = $epoch
+          }
+      - name: Log toolchain versions
+        shell: pwsh
+        run: |
+          $v143File = Join-Path $env:VCINSTALLDIR 'Auxiliary\Build\Microsoft.VCToolsVersion.v143.default.txt'
+          $v143Ver = if (Test-Path $v143File) { (Get-Content $v143File -Raw).Trim() } else { 'unknown' }
+          Write-Host "VCToolsVersion(v143)=$v143Ver"
+          Write-Host "VCToolsVersion(default)=$env:VCToolsVersion"
+          Write-Host "VCToolsRedistDir=$env:VCToolsRedistDir"
+          Write-Host "WindowsSDKVersion=$env:WindowsSDKVersion"
+          Write-Host "Qt=$env:QT_ROOT_DIR"
+      - name: Build Installer
+        shell: cmd
+        run: |
+          "C:/Program Files (x86)/Inno Setup 6/ISCC.exe" script_qt6.iss > installer_log.txt 2>&1 || (type installer_log.txt & exit /b 1)
+        working-directory: ./Software/dist_windows
+      - name: Verify Windows PE metadata
+        working-directory: ./Software
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedVersion = (Get-Content -Path 'RELEASE_VERSION' -Raw).Trim()
+          if ($expectedVersion -notmatch '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){3}$') {
+            throw "Expected 4-part numeric RELEASE_VERSION without leading zeros, got '$expectedVersion'"
+          }
+          $parts = $expectedVersion.Split('.')
+          $expParts = foreach ($p in $parts) {
+            if ($p.Length -gt 5 -or [int]$p -gt 65535) {
+              throw "RELEASE_VERSION component '$p' exceeds 65535 in '$expectedVersion'"
+            }
+            [int]$p
+          }
+          $expMajor, $expMinor, $expBuild, $expPrivate = $expParts
+
+          $installers = @(Get-ChildItem -Path 'dist_windows/Output' -Filter 'NOVINX*.exe' -File)
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly 1 installer matching dist_windows/Output/NOVINX*.exe, found $($installers.Count)"
+          }
+
+          $binaries = @(
+            'dist_windows/content/NOVINX.exe',
+            'dist_windows/content/UpdateElevate.exe',
+            'dist_windows/content/novinx-hooks.dll',
+            'dist_windows/content/novinx-hooks32.dll',
+            'dist_windows/content/novinx-unhook.dll',
+            'dist_windows/content/novinx-unhook32.dll',
+            'dist_windows/content/libraryinjector.dll',
+            'dist_windows/content/offsetfinder.exe'
+          ) | ForEach-Object { [pscustomobject]@{ Path = $_; IsInstaller = $false } }
+          $targets = $binaries + @([pscustomobject]@{ Path = $installers[0].FullName; IsInstaller = $true })
+
+          $errors = @()
+          foreach ($target in $targets) {
+            if (-not (Test-Path -Path $target.Path -PathType Leaf)) {
+              $errors += "$($target.Path): file not found"
+              continue
+            }
+            $leaf = Split-Path -Path $target.Path -Leaf
+            $info = (Get-Item -Path $target.Path).VersionInfo
+            $numeric = "$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart).$($info.ProductPrivatePart)"
+            $fileNumeric = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+            Write-Host ("{0} | ProductName='{1}' | ProductVersion='{2}' | ProductNumeric={3} | FileVersion='{4}' | FileNumeric={5} | CompanyName='{6}' | Language='{7}'" -f `
+              $leaf, $info.ProductName, $info.ProductVersion, $numeric, $info.FileVersion, $fileNumeric, $info.CompanyName, $info.Language)
+
+            # Inno Setup patches fixed-width fields in Setup.e32 with trailing spaces and uses Language Neutral (000004B0).
+            $productName = if ($target.IsInstaller) { "$($info.ProductName)".TrimEnd(' ') } else { $info.ProductName }
+            $productVersion = if ($target.IsInstaller) { "$($info.ProductVersion)".TrimEnd(' ') } else { $info.ProductVersion }
+            $fileVersion = if ($target.IsInstaller) { "$($info.FileVersion)".TrimEnd(' ') } else { $info.FileVersion }
+            $companyName = if ($target.IsInstaller) { "$($info.CompanyName)".TrimEnd(' ') } else { $info.CompanyName }
+
+            if ($productName -cne 'NOVINX') {
+              $errors += "$($target.Path): ProductName expected 'NOVINX', got '$($info.ProductName)'"
+            }
+            if ($productVersion -cne $expectedVersion) {
+              $errors += "$($target.Path): ProductVersion expected '$expectedVersion', got '$($info.ProductVersion)'"
+            }
+            if ($info.ProductMajorPart -ne $expMajor -or
+                $info.ProductMinorPart -ne $expMinor -or
+                $info.ProductBuildPart -ne $expBuild -or
+                $info.ProductPrivatePart -ne $expPrivate) {
+              $errors += "$($target.Path): numeric ProductVersion expected '$expectedVersion', got '$numeric'"
+            }
+            if ($companyName -cne 'Amirmahdi Saadati Otrabad') {
+              $errors += "$($target.Path): CompanyName expected 'Amirmahdi Saadati Otrabad', got '$($info.CompanyName)'"
+            }
+            if ($leaf -cne 'UpdateElevate.exe') {
+              if ($fileVersion -cne $expectedVersion) {
+                $errors += "$($target.Path): FileVersion expected '$expectedVersion', got '$($info.FileVersion)'"
+              }
+              if ($info.FileMajorPart -ne $expMajor -or
+                  $info.FileMinorPart -ne $expMinor -or
+                  $info.FileBuildPart -ne $expBuild -or
+                  $info.FilePrivatePart -ne $expPrivate) {
+                $errors += "$($target.Path): numeric FileVersion expected '$expectedVersion', got '$fileNumeric'"
+              }
+            }
+            if (-not $target.IsInstaller -and $info.Language -cne 'English (United States)') {
+              $errors += "$($target.Path): Language expected 'English (United States)', got '$($info.Language)'"
+            }
+          }
+
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ -ErrorAction Continue }
+            exit 1
+          }
+      - name: Check Package
+        working-directory: ./Software
+        shell: bash
+        run: |
+          set -xe
+          PKG_PATH=$(ls dist_windows/Output/NOVINX*.exe)
+          PKG_NAME=$(basename "$PKG_PATH")
+          echo "PKG_PATH=Software/$PKG_PATH" >> $GITHUB_ENV
+          echo "PKG_NAME=$PKG_NAME" >> $GITHUB_ENV
+      - name: Upload Package
+        uses: actions/upload-artifact@v7
+        with:
+          name: NOVINX-Setup
+          path: ${{ env.PKG_PATH }}
+      - name: Upload build logs (for debugging)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs
+          if-no-files-found: ignore
+          path: |
+            Software/build_msbuild.log
+            Software/generate_sln.log
+            Software/build-vars.prf
+            Software/dist_windows/installer_log.txt
+            Software/dist_windows/Output/
