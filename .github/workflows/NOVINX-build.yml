@@ -23,16 +23,58 @@ jobs:
         shell: pwsh
         run: |
           $root = $env:GITHUB_WORKSPACE
-          if (-not (Test-Path (Join-Path $root 'Software/Lightpack.pro'))) {
-            $zip = Get-ChildItem -Path $root -Filter '*.zip' | Select-Object -First 1
+          $probe = 'Software/Lightpack.pro'
+
+          function Test-SourceTree([string]$base) {
+            Test-Path (Join-Path $base $probe)
+          }
+
+          if (-not (Test-SourceTree $root)) {
+            $zip = Get-ChildItem -Path $root -Filter 'NOVINX-source.zip' | Select-Object -First 1
+            if (-not $zip) {
+              $zip = Get-ChildItem -Path $root -Filter '*.zip' | Select-Object -First 1
+            }
             if ($zip) {
               Write-Host "Found $($zip.Name) - extracting into the repo root..."
               Expand-Archive -Path $zip.FullName -DestinationPath $root -Force
             }
           }
-          if (-not (Test-Path (Join-Path $root 'Software/Lightpack.pro'))) {
-            Get-ChildItem -Path $root | ForEach-Object { Write-Host $_.Name }
-            throw "Source tree not found. Upload the CONTENTS of NOVINX-source.zip (the .github and Software folders at repo root), or keep NOVINX-source.zip in the repo root - this step extracts it automatically."
+
+          # Root-cause fix: a zip that wraps the whole tree in a folder
+          # (e.g. novinx/ or NOVINX-source/) leaves the sources one level deep.
+          # Flatten: find a wrapper directory that contains the project and
+          # move its contents (including dot-folders) up to the repo root.
+          if (-not (Test-SourceTree $root)) {
+            $wrapper = Get-ChildItem -Path $root -Directory | Where-Object {
+              (Test-Path (Join-Path $_.FullName $probe)) -or
+              (Test-Path (Join-Path $_.FullName 'NOVINX-source.zip'))
+            } | Select-Object -First 1
+            if ($wrapper) {
+              Write-Host "Source tree found inside '$($wrapper.Name)' - flattening into the repo root..."
+              $nestedZip = Join-Path $wrapper.FullName 'NOVINX-source.zip'
+              if ((Test-Path $nestedZip) -and -not (Test-SourceTree $wrapper.FullName)) {
+                Write-Host "Extracting nested $($nestedZip) ..."
+                Expand-Archive -Path $nestedZip -DestinationPath $wrapper.FullName -Force
+              }
+              Get-ChildItem -Path $wrapper.FullName -Force | ForEach-Object {
+                $dest = Join-Path $root $_.Name
+                if (Test-Path $dest) {
+                  if ($_.PSIsContainer) {
+                    # merge directories without losing either side's files
+                    Copy-Item -Path (Join-Path $_.FullName '*') -Destination $dest -Recurse -Force
+                  } else {
+                    Copy-Item -Path $_.FullName -Destination $dest -Force
+                  }
+                } else {
+                  Move-Item -Path $_.FullName -Destination $dest -Force
+                }
+              }
+            }
+          }
+
+          if (-not (Test-SourceTree $root)) {
+            Get-ChildItem -Path $root -Force | ForEach-Object { Write-Host $_.Name }
+            throw "Source tree not found. Upload NOVINX-source.zip (its CONTENTS must be the .github and Software folders) at the repo root - this step extracts it automatically, and also handles zips that wrap everything in a single folder."
           }
           Write-Host "Source tree OK"
       - name: Setup MSVC environment
